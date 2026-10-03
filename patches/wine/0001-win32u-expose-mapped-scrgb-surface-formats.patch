@@ -1,0 +1,191 @@
+Subject: [PATCH] win32u: Expose scRGB surface formats backed by host passthrough.
+
+The Wayland driver can attach a ready Windows-scRGB image description and map
+EXTENDED_SRGB_LINEAR to PASS_THROUGH. Mesa can expose passthrough without
+exposing generic extended-linear scRGB, so forwarding only its native format
+list prevents Windows presenters from selecting the existing mapping.
+
+Preserve native formats and append each concrete passthrough format with the
+Windows scRGB colorspace when the driver can use that mapping. Keep KHR and
+KHR2 count, capacity, error and pNext output contracts, and do not duplicate
+native scRGB entries. Leave unsupported drivers on the native query path.
+
+Base: wine-cachyos 1af37fd8f997bb59abeda5f74b50ac8339a89551
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index c2c4c2c6..49a1f5ea 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2691,6 +2691,129 @@ static void win32u_vkGetPhysicalDeviceProperties2KHR( VkPhysicalDevice client_ph
+     get_physical_device_properties2( physical_device, properties2, physical_device->instance->p_vkGetPhysicalDeviceProperties2KHR );
+ }
+ 
++static VkResult get_mapped_surface_formats( struct vulkan_physical_device *physical_device,
++                                           struct surface *surface,
++                                           const VkPhysicalDeviceSurfaceInfo2KHR *surface_info,
++                                           uint32_t *format_count, VkSurfaceFormatKHR *formats,
++                                           VkSurfaceFormat2KHR *formats2 )
++{
++    struct vulkan_instance *instance = physical_device->instance;
++    VkPhysicalDeviceSurfaceInfo2KHR surface_info_host;
++    VkSurfaceFormat2KHR *host_formats2 = NULL;
++    VkSurfaceFormatKHR *host_formats = NULL;
++    VkImageCompressionPropertiesEXT *compression = NULL, *output_compression;
++    uint32_t host_count = 0, total_count, written, i, j;
++    BOOL want_compression = FALSE;
++    VkResult res;
++
++    if (surface_info)
++    {
++        surface_info_host = *surface_info;
++        surface_info_host.surface = surface_host_handle( surface );
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR( physical_device->host.physical_device,
++                                                                &surface_info_host, &host_count, NULL );
++    }
++    else
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
++                                                               surface_host_handle( surface ), &host_count, NULL );
++    if (res) return res;
++    if (!host_count)
++    {
++        *format_count = 0;
++        return VK_SUCCESS;
++    }
++    if (host_count > UINT32_MAX / 2) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (!(host_formats2 = calloc( host_count, 2 * sizeof(*host_formats2) )))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    if (formats2)
++        for (i = 0; i < *format_count; i++)
++            if (find_vk_struct( formats2[i].pNext, VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT ))
++                want_compression = TRUE;
++
++    if (want_compression && !(compression = calloc( host_count, sizeof(*compression) )))
++    {
++        res = VK_ERROR_OUT_OF_HOST_MEMORY;
++        goto done;
++    }
++    if (surface_info)
++    {
++        for (i = 0; i < host_count; i++)
++        {
++            host_formats2[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
++            if (compression)
++            {
++                compression[i].sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
++                host_formats2[i].pNext = &compression[i];
++            }
++        }
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR( physical_device->host.physical_device,
++                                                                &surface_info_host, &host_count, host_formats2 );
++    }
++    else
++    {
++        if (!(host_formats = calloc( host_count, sizeof(*host_formats) )))
++        {
++            res = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto done;
++        }
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
++                                                               surface_host_handle( surface ), &host_count, host_formats );
++        if (res == VK_SUCCESS || res == VK_INCOMPLETE)
++            for (i = 0; i < host_count; i++) host_formats2[i].surfaceFormat = host_formats[i];
++    }
++    if (res != VK_SUCCESS && res != VK_INCOMPLETE) goto done;
++
++    /* Wine supplies the Windows description while the host carries its pixels
++     * through pass-through. Preserve the native entries and their ordering. */
++    total_count = host_count;
++    for (i = 0; i < host_count; i++)
++    {
++        if (host_formats2[i].surfaceFormat.colorSpace != VK_COLOR_SPACE_PASS_THROUGH_EXT ||
++            host_formats2[i].surfaceFormat.format == VK_FORMAT_UNDEFINED)
++            continue;
++        for (j = 0; j < total_count; j++)
++            if (host_formats2[j].surfaceFormat.format == host_formats2[i].surfaceFormat.format &&
++                host_formats2[j].surfaceFormat.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++                break;
++        if (j < total_count) continue;
++
++        host_formats2[total_count] = host_formats2[i];
++        host_formats2[total_count++].surfaceFormat.colorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++    }
++
++    if (!formats && !formats2)
++    {
++        *format_count = total_count;
++        goto done;
++    }
++    written = min( *format_count, total_count );
++    for (i = 0; i < written; i++)
++    {
++        if (formats) formats[i] = host_formats2[i].surfaceFormat;
++        else
++        {
++            formats2[i].surfaceFormat = host_formats2[i].surfaceFormat;
++            if ((output_compression = find_vk_struct( formats2[i].pNext,
++                                                     VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT )))
++            {
++                const VkImageCompressionPropertiesEXT *host_compression = host_formats2[i].pNext;
++
++                output_compression->imageCompressionFlags = host_compression->imageCompressionFlags;
++                output_compression->imageCompressionFixedRateFlags = host_compression->imageCompressionFixedRateFlags;
++            }
++        }
++    }
++    *format_count = written;
++    if (written < total_count) res = VK_INCOMPLETE;
++
++done:
++    free( compression );
++    free( host_formats );
++    free( host_formats2 );
++    return res;
++}
++
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
+                                                              uint32_t *format_count, VkSurfaceFormatKHR *formats )
+ {
+@@ -2700,8 +2823,12 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice cl
+     VkResult res;
+ 
+     pthread_mutex_lock( &surface->host_lock );
+-    res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
+-                                                            surface_host_handle( surface ), format_count, formats );
++    if (driver_funcs->p_vulkan_map_colorspace( VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, surface->client ) ==
++        VK_COLOR_SPACE_PASS_THROUGH_EXT)
++        res = get_mapped_surface_formats( physical_device, surface, NULL, format_count, formats, NULL );
++    else
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
++                                                                surface_host_handle( surface ), format_count, formats );
+     pthread_mutex_unlock( &surface->host_lock );
+     return res;
+ }
+@@ -2725,7 +2852,7 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
+             FIXME( "Emulating vkGetPhysicalDeviceSurfaceFormats2KHR, ignoring pNext.\n" );
+         if (!formats) return win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( client_physical_device, surface_info->surface, format_count, NULL );
+ 
+-        surface_formats = calloc( *format_count, sizeof(*surface_formats) );
++        surface_formats = calloc( max( *format_count, 1 ), sizeof(*surface_formats) );
+         if (!surface_formats) return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+         res = win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( client_physical_device, surface_info->surface, format_count, surface_formats );
+@@ -2736,9 +2863,15 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
+     }
+ 
+     pthread_mutex_lock( &surface->host_lock );
+-    surface_info_host.surface = surface_host_handle( surface );
+-    res = instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR( physical_device->host.physical_device,
+-                                                             &surface_info_host, format_count, formats );
++    if (driver_funcs->p_vulkan_map_colorspace( VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, surface->client ) ==
++        VK_COLOR_SPACE_PASS_THROUGH_EXT)
++        res = get_mapped_surface_formats( physical_device, surface, surface_info, format_count, NULL, formats );
++    else
++    {
++        surface_info_host.surface = surface_host_handle( surface );
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR( physical_device->host.physical_device,
++                                                                 &surface_info_host, format_count, formats );
++    }
+     pthread_mutex_unlock( &surface->host_lock );
+     return res;
+ }
