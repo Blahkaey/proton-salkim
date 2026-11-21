@@ -1,6 +1,7 @@
 [submodule "wine"]
 	path = wine
-	url = https://github.com/nanomatters/wine-cachyos.git
+	url = https://github.com/Blahkaey/wine-salkim.git
+	branch = partydeck
 [submodule "meson"]
 	path = meson
 	url = https://github.com/mesonbuild/meson.git
@@ -30,8 +31,8 @@
 	url = https://github.com/SveSop/wine-nvoptix.git
 [submodule "dxvk"]
 	path = dxvk
-	url = https://github.com/nanomatters/dxvk-salkim.git
-	branch = salkim
+	url = https://github.com/Blahkaey/dxvk-salkim.git
+	branch = partydeck
 [submodule "openvr"]
 	path = openvr
 	url = https://github.com/ValveSoftware/openvr
