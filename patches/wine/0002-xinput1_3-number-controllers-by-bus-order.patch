@@ -1,0 +1,143 @@
+Subject: [PATCH] xinput1_3: Number controllers in the order they reached the bus.
+
+XInput gives a controller the lowest free user index when it first sees it,
+and it sees the controllers of a refresh in the order the device class key
+lists their interfaces: by name, which is by vendor and product id and then
+by a hash of each device's place in the device tree. Four pads of one id come
+out in hash order, and a pad of a lower id comes before every pad of a higher
+one, whichever was connected first.
+
+winebus.sys gives each device the lowest index no present device of its bus
+holds, so devices that stay are numbered in the order they arrive, and the
+index is the last field of the instance id of a device without a unique serial
+number. winexinput.sys passes that id to its XInput child, which ntoskrnl.exe
+records as the parent of the HID device the interface belongs to. Read the
+index there, collect the interfaces of a refresh, and add them in index order.
+
+An opened controller keeps its user index, a controller that arrives later
+still takes the lowest free one, and the preferred index of a Steam virtual
+pad is honoured as before. A device whose instance id holds no index counts as
+index 0 and keeps the class key's order among its equals. No device id
+changes.
+
+Base: wine-salkim 6276cd2eeb1006dc0594b92b3295ef2e2800d4ad
+---
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 847d7fe..04a7cf3 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -881,13 +881,70 @@ static enum interface_status get_controller_interface_status(HKEY class_key, con
+     return wcsicmp(path, device_path) ? INTERFACE_REMOVED : INTERFACE_PRESENT;
+ }
+ 
++struct controller_interface
++{
++    WCHAR path[MAX_PATH];
++    WCHAR interface_path[MAX_PATH * 2];
++    unsigned int bus_index;
++    unsigned int order;
++};
++
++/* winebus.sys numbers the devices of one bus in the order they arrive, and
++ * ends the instance id of a device that has no serial number of its own
++ * with that index. winexinput.sys passes the id on to its child, the parent
++ * of the interface's device, behind the prefix ntoskrnl.exe derives from the
++ * bus device. A device whose id holds no index counts as the first of its
++ * bus.
++ *
++ * ntoskrnl.exe records the parent as a device property, under a value type
++ * of its own that RegGetValueW refuses whichever types it is asked for. */
++static unsigned int get_controller_bus_index(HKEY device_key)
++{
++    static const WCHAR parent_format[] = L"System\\CurrentControlSet\\Enum\\%s\\Properties"
++                                         L"\\{4340a6c5-93fa-4706-972c-7b648008a5a7}\\0008";
++    WCHAR instance[MAX_PATH], path[MAX_PATH * 2], parent[MAX_PATH] = {0}, *tmp;
++    unsigned int level, prefix, unique, bus, index;
++    DWORD size = sizeof(instance);
++    HKEY parent_key;
++    int len = 0;
++    LONG ret;
++
++    if (RegGetValueW(device_key, NULL, L"DeviceInstance", RRF_RT_REG_SZ, NULL, instance, &size)) return 0;
++    swprintf(path, ARRAY_SIZE(path), parent_format, instance);
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &parent_key)) return 0;
++    size = sizeof(parent) - sizeof(WCHAR);
++    ret = RegQueryValueExW(parent_key, NULL, NULL, NULL, (BYTE *)parent, &size);
++    RegCloseKey(parent_key);
++    if (ret || !(tmp = wcsrchr(parent, '\\'))) return 0;
++    tmp++;
++    if (swscanf(tmp, L"%x&%x&%x&1&%x&0&%x%n", &level, &prefix, &unique, &bus, &index, &len) != 5 || tmp[len])
++        return 0;
++    return index;
++}
++
++static int compare_controller_interfaces(const void *a, const void *b)
++{
++    const struct controller_interface *left = a, *right = b;
++
++    if (left->bus_index != right->bus_index) return left->bus_index < right->bus_index ? -1 : 1;
++    return left->order < right->order ? -1 : 1;
++}
++
+ /* SetupAPI can silently omit interfaces after internal errors. Read Wine's
+  * interface source directly so transient failures remain distinguishable
+- * from an empty list and static, incomplete registrations. */
++ * from an empty list and static, incomplete registrations.
++ *
++ * The class key lists interfaces by name: by vendor and product, then by a
++ * hash of each device's place in the device tree. Collect them and add them
++ * in the order their devices reached the bus instead, so that user indices
++ * follow it whatever the controllers' ids. An opened controller keeps its
++ * index, and one that arrives later takes the lowest free one. */
+ static BOOL enumerate_controller_interfaces(HKEY class_key)
+ {
+-    WCHAR name[MAX_PATH], reference[MAX_PATH], path[MAX_PATH], interface_path[MAX_PATH * 2];
++    WCHAR name[MAX_PATH], reference[MAX_PATH], path[MAX_PATH];
+     DWORD index = 0, reference_index, size, linked;
++    struct controller_interface *interfaces = NULL, *grown;
++    unsigned int count = 0, capacity = 0, i;
+     HKEY device_key, reference_key;
+     LONG ret, reference_ret;
+     BOOL complete = TRUE;
+@@ -940,9 +997,22 @@ static BOOL enumerate_controller_interfaces(HKEY class_key)
+                 }
+                 else if (*path && !(size % sizeof(WCHAR)))
+                 {
+-                    if (!set_pending_controller(path, try_add_device(path) == DISCOVERY_PENDING)) complete = FALSE;
+-                    swprintf(interface_path, ARRAY_SIZE(interface_path), L"%s\\%s", name, reference);
+-                    set_controller_interface_path(path, interface_path);
++                    if (count == capacity && (grown = realloc(interfaces, (capacity + 4) * sizeof(*interfaces))))
++                    {
++                        interfaces = grown;
++                        capacity += 4;
++                    }
++                    /* An interface left out leaves the refresh incomplete, to be retried. */
++                    if (count == capacity) complete = FALSE;
++                    else
++                    {
++                        lstrcpynW(interfaces[count].path, path, ARRAY_SIZE(interfaces[count].path));
++                        swprintf(interfaces[count].interface_path, ARRAY_SIZE(interfaces[count].interface_path),
++                                 L"%s\\%s", name, reference);
++                        interfaces[count].bus_index = get_controller_bus_index(device_key);
++                        interfaces[count].order = count;
++                        count++;
++                    }
+                 }
+             }
+             else if (reference_ret && !registry_data_incomplete(reference_ret))
+@@ -953,6 +1023,15 @@ static BOOL enumerate_controller_interfaces(HKEY class_key)
+         RegCloseKey(device_key);
+     }
+     if (ret != ERROR_NO_MORE_ITEMS) complete = FALSE;
++
++    if (count > 1) qsort(interfaces, count, sizeof(*interfaces), compare_controller_interfaces);
++    for (i = 0; i < count; ++i)
++    {
++        if (!set_pending_controller(interfaces[i].path, try_add_device(interfaces[i].path) == DISCOVERY_PENDING))
++            complete = FALSE;
++        set_controller_interface_path(interfaces[i].path, interfaces[i].interface_path);
++    }
++    free(interfaces);
+     return complete;
+ }
+ 
